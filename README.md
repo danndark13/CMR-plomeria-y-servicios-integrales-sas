@@ -9,6 +9,7 @@ Antigravity is our next-generation, agent-first IDE designed for high-velocity, 
   - Or in a terminal run `npm run dev` and visit `http://localhost:9002`.
 - **Deploy**: You can deploy your changes to Firebase App Hosting by using the integrated terminal and standard Firebase CLI commands, just as you did in Firebase Studio.
 - **Firestore rules**: Deploying App Hosting does not publish Firestore Security Rules. After signing in with Firebase CLI, publish the rules separately with `firebase deploy --only firestore:rules --project studio-4236454254-aba86`.
+- **Acceso estable**: En Firebase Console, activa **Authentication > Sign-in method > Email/Password** antes de desplegar esta versión. Los perfiles existentes se conservan y se vinculan al nuevo UID al iniciar sesión; los expedientes y las nóminas no se migran ni se modifican.
 - **Cleanup**: Cleanup unused artifacts with the @cleanup workflow.
 
 ## Operación de nómina y contabilidad

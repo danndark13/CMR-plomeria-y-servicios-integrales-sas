@@ -10,7 +10,7 @@ import { Loader2, ShieldAlert } from "lucide-react"
 import { toast } from "@/hooks/use-toast"
 import { Button } from "@/components/ui/button"
 
-const INACTIVITY_TIMEOUT = 30 * 60 * 1000 // 30 minutos
+const INACTIVITY_TIMEOUT = 8 * 60 * 60 * 1000 // 8 horas
 
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { user, isUserLoading } = useUser()
@@ -20,6 +20,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname()
   const [mounted, setMounted] = useState(false)
   const lastActivity = useRef<number>(Date.now())
+  const inactivitySignOutStarted = useRef(false)
 
   useEffect(() => {
     setMounted(true)
@@ -50,13 +51,20 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user || !auth || !mounted) return
 
-    const events = ["mousedown", "mousemove", "keypress", "scroll", "touchstart"]
+    inactivitySignOutStarted.current = false
+    const events = ["mousedown", "mousemove", "keydown", "scroll", "touchstart"]
     events.forEach(name => window.addEventListener(name, handleActivity))
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") handleActivity()
+    }
+    window.addEventListener("focus", handleActivity)
+    document.addEventListener("visibilitychange", handleVisibilityChange)
 
     const interval = setInterval(() => {
       const now = Date.now()
-      if (now - lastActivity.current > INACTIVITY_TIMEOUT) {
-        toast({ title: "Sesión Expirada", description: "Cierre por inactividad.", variant: "destructive" })
+      if (!inactivitySignOutStarted.current && now - lastActivity.current > INACTIVITY_TIMEOUT) {
+        inactivitySignOutStarted.current = true
+        toast({ title: "Sesión Expirada", description: "La sesión se cerró después de 8 horas de inactividad.", variant: "destructive" })
         signOut(auth)
           .then(() => router.replace("/login"))
           .catch(error => {
@@ -68,6 +76,8 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
 
     return () => {
       events.forEach(name => window.removeEventListener(name, handleActivity))
+      window.removeEventListener("focus", handleActivity)
+      document.removeEventListener("visibilitychange", handleVisibilityChange)
       clearInterval(interval)
     }
   }, [user, auth, router, handleActivity, mounted])

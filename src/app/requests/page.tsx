@@ -1,7 +1,7 @@
 
 "use client"
 
-import { ChangeEvent, useState, useMemo } from "react"
+import { ChangeEvent, useState, useMemo, useEffect } from "react"
 import * as XLSX from "xlsx"
 import { useRouter } from "next/navigation"
 import { 
@@ -50,7 +50,7 @@ import { MOCK_REQUESTS, MOCK_COMPANIES, MOCK_TECHNICIANS } from "@/lib/mock-data
 import { StatusBadge } from "@/components/crm/status-badge"
 import Link from "next/link"
 import { useUser, useFirestore, useDoc, useMemoFirebase, useCollection } from '@/firebase'
-import { collection, doc, addDoc, setDoc, updateDoc, writeBatch } from 'firebase/firestore'
+import { collection, doc, addDoc, setDoc, updateDoc, writeBatch, query, orderBy, documentId, limit, startAfter, getDocs } from 'firebase/firestore'
 import { toast } from "@/hooks/use-toast"
 import { errorEmitter } from '@/firebase/error-emitter'
 import { FirestorePermissionError } from '@/firebase/errors'
@@ -58,6 +58,7 @@ import { ServiceCategory, ServiceRequest, ServiceStatus, TechnicianIntervention 
 import { cn } from "@/lib/utils"
 
 const FINISHED_STATUSES = new Set(["completed", "cancelled"])
+const REQUESTS_PAGE_SIZE = 100
 const SERVICE_CATEGORIES: ServiceCategory[] = ["Plomería", "Electricidad", "Cerrajería", "Vidriería", "Trabajo en Alturas", "Instalación", "Destaponamiento", "Taponamiento", "Impermeabilización", "Garantía"]
 type BulkRequestDraft = {
   claimNumber: string
@@ -87,6 +88,9 @@ export default function RequestsPage() {
   const [searchTerm, setSearchTerm] = useState("")
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>("ALL")
   const [selectedStatusFilter, setSelectedStatusFilter] = useState<string>("ALL")
+  const [olderRequests, setOlderRequests] = useState<ServiceRequest[]>([])
+  const [hasMoreRequests, setHasMoreRequests] = useState<boolean | null>(null)
+  const [isLoadingMoreRequests, setIsLoadingMoreRequests] = useState(false)
   const [isCreating, setIsCreating] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [bulkRequestsPreview, setBulkRequestsPreview] = useState<BulkRequestDraft[] | null>(null)
@@ -111,9 +115,91 @@ export default function RequestsPage() {
   // Fetch real requests from Firestore
   const requestsQuery = useMemoFirebase(() => {
     if (!db || !user) return null
-    return collection(db, "service_requests")
+    return query(
+      collection(db, "service_requests"),
+      orderBy("createdAt", "desc"),
+      orderBy(documentId(), "desc"),
+      limit(REQUESTS_PAGE_SIZE)
+    )
   }, [db, user])
   const { data: firestoreRequests, isLoading: isRequestsLoading } = useCollection(requestsQuery)
+
+  useEffect(() => {
+    setOlderRequests([])
+    setHasMoreRequests(null)
+  }, [user?.uid])
+
+  useEffect(() => {
+    if (hasMoreRequests === null && firestoreRequests && !isRequestsLoading) {
+      setHasMoreRequests(firestoreRequests.length === REQUESTS_PAGE_SIZE)
+    }
+  }, [firestoreRequests, hasMoreRequests, isRequestsLoading])
+
+  const allFirestoreRequests = useMemo(() => {
+    const firstPage = firestoreRequests || []
+    const firstPageIds = new Set(firstPage.map(request => request.id))
+    return [...firstPage, ...olderRequests.filter(request => !firstPageIds.has(request.id))]
+  }, [firestoreRequests, olderRequests])
+
+  const fetchNextRequestsPage = async (loadedRequests: ServiceRequest[]) => {
+    if (!db) throw new Error("No hay conexión con Firestore.")
+    const requestsRef = collection(db, "service_requests")
+    const lastRequest = loadedRequests[loadedRequests.length - 1]
+    const pageQuery = lastRequest
+      ? query(
+          requestsRef,
+          orderBy("createdAt", "desc"),
+          orderBy(documentId(), "desc"),
+          startAfter(lastRequest.createdAt, lastRequest.id),
+          limit(REQUESTS_PAGE_SIZE)
+        )
+      : query(
+          requestsRef,
+          orderBy("createdAt", "desc"),
+          orderBy(documentId(), "desc"),
+          limit(REQUESTS_PAGE_SIZE)
+        )
+    const snapshot = await getDocs(pageQuery)
+    const page = snapshot.docs.map(requestDoc => ({
+      ...requestDoc.data(),
+      id: requestDoc.id,
+    })) as ServiceRequest[]
+    const loadedIds = new Set(loadedRequests.map(request => request.id))
+    const requests = [...loadedRequests, ...page.filter(request => !loadedIds.has(request.id))]
+    return { requests, hasMore: page.length === REQUESTS_PAGE_SIZE }
+  }
+
+  const loadMoreRequests = async () => {
+    if (isLoadingMoreRequests || hasMoreRequests !== true) return
+    setIsLoadingMoreRequests(true)
+    try {
+      const { requests, hasMore } = await fetchNextRequestsPage(allFirestoreRequests)
+      const firstPageIds = new Set((firestoreRequests || []).map(request => request.id))
+      setOlderRequests(requests.filter(request => !firstPageIds.has(request.id)))
+      setHasMoreRequests(hasMore)
+    } catch (error) {
+      console.error("Could not load the next service-request page:", error)
+      toast({ variant: "destructive", title: "No se pudieron cargar más expedientes", description: error instanceof Error ? error.message : "Verifica la conexión e inténtalo de nuevo." })
+    } finally {
+      setIsLoadingMoreRequests(false)
+    }
+  }
+
+  const loadAllRequests = async () => {
+    if (!firestoreRequests || isRequestsLoading) throw new Error("La primera página de la bitácora aún se está cargando.")
+    let requests = allFirestoreRequests
+    let hasMore = hasMoreRequests ?? requests.length === REQUESTS_PAGE_SIZE
+    while (hasMore) {
+      const previousLength = requests.length
+      const nextPage = await fetchNextRequestsPage(requests)
+      requests = nextPage.requests
+      hasMore = nextPage.hasMore && requests.length > previousLength
+    }
+    const firstPageIds = new Set(firestoreRequests.map(request => request.id))
+    setOlderRequests(requests.filter(request => !firstPageIds.has(request.id)))
+    setHasMoreRequests(false)
+    return requests
+  }
 
   // Fetch Companies and Accounts
   const companiesQuery = useMemoFirebase(() => {
@@ -140,7 +226,7 @@ export default function RequestsPage() {
   const canManageStatus = isAdmin || profile?.roleId === 'Servicio al Cliente'
 
   const allRequests = useMemo(() => {
-    const combined = [...(firestoreRequests || [])]
+    const combined = [...allFirestoreRequests]
     const seenIds = new Set(combined.map(r => r.id))
     const seenClaims = new Set(combined.map(r => r.claimNumber?.toUpperCase()))
     
@@ -161,7 +247,7 @@ export default function RequestsPage() {
     }
 
     return combined
-  }, [firestoreRequests, isTech, profile])
+  }, [allFirestoreRequests, isTech, profile])
 
   const filteredRequests = useMemo(() => {
     return allRequests.filter(req => {
@@ -253,7 +339,8 @@ export default function RequestsPage() {
       if (!rows.length) throw new Error("La hoja no contiene filas.")
       const seenClaims = new Set<string>()
       const claimRows = new Map<string, number>()
-      const existingByClaim = new Map((firestoreRequests || []).map(request => [
+      const completeRequests = await loadAllRequests()
+      const existingByClaim = new Map(completeRequests.map(request => [
         normalizeSpreadsheetValue(request.claimNumber),
         request
       ]))
@@ -361,7 +448,7 @@ export default function RequestsPage() {
     }
     setIsProcessing(true)
     try {
-      const existingByClaim = new Map(firestoreRequests.map(request => [request.claimNumber.toUpperCase().trim(), request]))
+      const existingByClaim = new Map(allFirestoreRequests.map(request => [request.claimNumber.toUpperCase().trim(), request]))
       const batch = writeBatch(db)
       const now = new Date().toISOString()
       const existingCategoryNames = new Set(firestoreServiceCategories.map((item: any) => normalizeSpreadsheetValue(item.name)))
@@ -519,14 +606,15 @@ export default function RequestsPage() {
 
   const handleBackfillFolios = async () => {
     if (!db || !firestoreRequests) return
-    const missingFolios = firestoreRequests.filter(request => request.folio === undefined || request.folio === null)
-    if (!missingFolios.length) {
-      toast({ title: "Folios al día", description: "Todos los expedientes existentes ya tienen folio." })
-      return
-    }
-
     setIsProcessing(true)
     try {
+      const completeRequests = await loadAllRequests()
+      const missingFolios = completeRequests.filter(request => request.folio === undefined || request.folio === null)
+      if (!missingFolios.length) {
+        toast({ title: "Folios al día", description: "Todos los expedientes existentes ya tienen folio." })
+        return
+      }
+
       for (let index = 0; index < missingFolios.length; index += 450) {
         const batch = writeBatch(db)
         missingFolios.slice(index, index + 450).forEach(request => {
@@ -603,12 +691,48 @@ export default function RequestsPage() {
       .finally(() => setIsProcessing(false))
   }
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
+    let exportRequests: ServiceRequest[]
+    try {
+      const completeRequests = await loadAllRequests()
+      const combined = [...completeRequests]
+      const seenIds = new Set(combined.map(request => request.id))
+      const seenClaims = new Set(combined.map(request => request.claimNumber?.toUpperCase()))
+      for (const mock of MOCK_REQUESTS) {
+        const mockClaim = mock.claimNumber?.toUpperCase()
+        if (!seenIds.has(mock.id) && !seenClaims.has(mockClaim)) {
+          combined.push(mock)
+          seenIds.add(mock.id)
+          seenClaims.add(mockClaim)
+        }
+      }
+      exportRequests = combined.filter(request => {
+        const matchesSearch = (
+          (request.claimNumber || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
+          (request.insuredName || "").toLowerCase().includes(searchTerm.toLowerCase())
+        )
+        const matchesCompany = selectedCompanyFilter === "ALL" || request.companyId === selectedCompanyFilter
+        const matchesStatus = selectedStatusFilter === "ALL" || request.status === selectedStatusFilter
+        const matchesTechnician = !isTech || request.interventions?.some((intervention: TechnicianIntervention) => intervention.technicianId === profile?.username) ||
+          request.scheduledVisit?.technicianId === profile?.username
+        return matchesSearch && matchesCompany && matchesStatus && matchesTechnician
+      }).sort((a, b) => {
+        const aFinished = FINISHED_STATUSES.has(a.status)
+        const bFinished = FINISHED_STATUSES.has(b.status)
+        if (aFinished !== bFinished) return aFinished ? 1 : -1
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      })
+    } catch (error) {
+      console.error("Could not load all service requests for export:", error)
+      toast({ variant: "destructive", title: "No se pudo preparar la planilla", description: error instanceof Error ? error.message : "Verifica la conexión e inténtalo de nuevo." })
+      return
+    }
+
     const headers = [
       "Expediente", "Fecha", "Asistencia", "Cuenta", "Asegurado", "Dirección", "Ciudad", "Tipo de Servicio", "Estado"
     ]
 
-    const csvRows = filteredRequests.map(req => {
+    const csvRows = exportRequests.map(req => {
       const companyName = allCompanies.find(c => c.id === req.companyId)?.name || "N/A"
 
       return [
@@ -664,7 +788,7 @@ export default function RequestsPage() {
               <Plus className="h-5 w-5" /> Crear un nuevo servicio
             </Button>
           )}
-          {isAdmin && firestoreRequests?.some(request => request.folio === undefined || request.folio === null) && (
+          {isAdmin && firestoreRequests && (
             <Button variant="outline" className="gap-2 h-10 font-bold" onClick={handleBackfillFolios} disabled={isProcessing || isRequestsLoading}>
               {isProcessing ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
               Completar folios existentes
@@ -707,7 +831,7 @@ export default function RequestsPage() {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50"><tr><th className="p-2">Expediente</th><th className="p-2">Acción</th><th className="p-2">Asistencia</th><th className="p-2">Servicio</th><th className="p-2">Cliente/usuario</th><th className="p-2">Dirección</th><th className="p-2">Ticket / reporte</th><th className="p-2">Técnico</th><th className="p-2">Asesor autorizó</th></tr></thead>
                   <tbody>{bulkRequestsPreview.slice(0, 20).map((draft, index) => {
-                    const found = firestoreRequests?.some(request => request.claimNumber.trim().toUpperCase() === draft.claimNumber)
+                    const found = allFirestoreRequests.some(request => request.claimNumber.trim().toUpperCase() === draft.claimNumber)
                     return <tr key={`${draft.claimNumber}-${index}`} className="border-t"><td className="p-2 font-bold">{draft.claimNumber}</td><td className="p-2">{found ? "Actualizar datos" : "Crear expediente"}</td><td className="p-2">{allCompanies.find(company => company.id === draft.companyId)?.name || draft.companyId}</td><td className="p-2">{draft.category}</td><td className="p-2">{draft.insuredName}</td><td className="p-2">{draft.address}, {draft.city}</td><td className="max-w-xs p-2">{draft.report ? `${draft.report.slice(0, 100)}${draft.report.length > 100 ? "..." : ""}` : "Sin reporte"}</td><td className="p-2">{draft.technicianId || "—"}</td><td className="p-2">{draft.authorizedByAdvisor || "—"}</td></tr>
                   })}</tbody>
                 </table>
@@ -857,6 +981,17 @@ export default function RequestsPage() {
           </Table>
         </CardContent>
       </Card>
+      {hasMoreRequests && (
+        <div className="flex flex-col items-center gap-2">
+          <p className="text-xs text-muted-foreground">
+            Mostrando {allFirestoreRequests.length} expedientes; carga más para incluirlos en la búsqueda.
+          </p>
+          <Button variant="outline" onClick={loadMoreRequests} disabled={isLoadingMoreRequests}>
+            {isLoadingMoreRequests ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+            Cargar más expedientes
+          </Button>
+        </div>
+      )}
 
       <Dialog open={isCreating} onOpenChange={(open) => {
         setIsCreating(open)

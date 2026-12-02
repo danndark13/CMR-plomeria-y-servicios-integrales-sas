@@ -9,12 +9,17 @@ import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
 import { ShieldCheck, Lock, User, Loader2, Globe, Mail, Smartphone, Download, Share, PlusSquare, HelpCircle, RefreshCw, AlertCircle, Trash2 } from "lucide-react"
 import { toast } from "@/hooks/use-toast"
-import { signInAnonymously, signOut } from "firebase/auth"
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from "firebase/auth"
 import { doc, setDoc, getDocs, query, collection, where } from "firebase/firestore"
 import { useFirebase } from "@/firebase"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { errorEmitter } from '@/firebase/error-emitter'
 import { FirestorePermissionError } from '@/firebase/errors'
+
+function getAuthErrorCode(error: unknown): string | null {
+  if (typeof error !== "object" || error === null || !("code" in error)) return null
+  return typeof error.code === "string" ? error.code : null
+}
 
 function RYSLogo({ className }: { className?: string }) {
   return (
@@ -118,11 +123,7 @@ export default function LoginPage() {
     }
 
     try {
-      // 1. Sign in
-      const userCredential = await signInAnonymously(auth)
-      const user = userCredential.user
-
-      // 2. Prepare default data based on ID
+      // 1. Prepare default data based on ID
       let roleId = "Servicio al Cliente"
       let firstName = "Colaborador"
       let lastName = inputId
@@ -149,7 +150,25 @@ export default function LoginPage() {
         }
       }
 
-      // 3. PERSISTENCE LOGIC: Check if this username already has a profile from a previous session
+      // 2. Use a stable Firebase identity so each login does not create another anonymous user.
+      let user
+      try {
+        user = (await signInWithEmailAndPassword(auth, email, password)).user
+      } catch (signInError) {
+        const code = getAuthErrorCode(signInError)
+        if (code !== "auth/user-not-found" && code !== "auth/invalid-credential" && code !== "auth/invalid-login-credentials") {
+          throw signInError
+        }
+
+        try {
+          user = (await createUserWithEmailAndPassword(auth, email, password)).user
+        } catch (createError) {
+          if (getAuthErrorCode(createError) !== "auth/email-already-in-use") throw createError
+          user = (await signInWithEmailAndPassword(auth, email, password)).user
+        }
+      }
+
+      // 3. Check if this username already has a profile from a previous anonymous session.
       const q = query(collection(firestore, "user_profiles"), where("username", "==", inputId))
       const querySnapshot = await getDocs(q)
       
@@ -161,7 +180,7 @@ export default function LoginPage() {
           left.id.localeCompare(right.id)
         )[0]?.data || {}
 
-      // 4. Create or update profile with the current UID
+      // 4. Create or update the profile with the stable UID without changing domain records.
       const profileRef = doc(firestore, "user_profiles", user.uid)
       const profileData = {
         ...existingData, // Preserves names, emails, etc. from existing session
@@ -198,15 +217,12 @@ export default function LoginPage() {
 
     } catch (error: any) {
       console.error("Login failed:", error)
-      try {
-        await signOut(auth)
-      } catch (signOutError) {
-        console.error("Could not clear the incomplete login session:", signOutError)
-      }
       toast({
         variant: "destructive",
         title: "Error de Sistema",
-        description: error instanceof Error ? error.message : "No se pudo validar el perfil en la base de datos.",
+        description: getAuthErrorCode(error) === "auth/operation-not-allowed"
+          ? "Habilita Email/Password en los proveedores de Firebase Authentication e inténtalo de nuevo."
+          : error instanceof Error ? error.message : "No se pudo validar el perfil en la base de datos.",
       })
       setIsLoading(false)
     }
