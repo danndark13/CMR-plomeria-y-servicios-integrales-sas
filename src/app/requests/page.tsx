@@ -1,7 +1,7 @@
 
 "use client"
 
-import { ChangeEvent, useState, useMemo, useEffect } from "react"
+import { ChangeEvent, useState, useMemo, useEffect, useRef } from "react"
 import * as XLSX from "xlsx"
 import { useRouter } from "next/navigation"
 import { 
@@ -91,6 +91,8 @@ export default function RequestsPage() {
   const [olderRequests, setOlderRequests] = useState<ServiceRequest[]>([])
   const [hasMoreRequests, setHasMoreRequests] = useState<boolean | null>(null)
   const [isLoadingMoreRequests, setIsLoadingMoreRequests] = useState(false)
+  const [isSearchingAllRequests, setIsSearchingAllRequests] = useState(false)
+  const requestsLoadPromise = useRef<Promise<ServiceRequest[]> | null>(null)
   const [isCreating, setIsCreating] = useState(false)
   const [isProcessing, setIsProcessing] = useState(false)
   const [bulkRequestsPreview, setBulkRequestsPreview] = useState<BulkRequestDraft[] | null>(null)
@@ -122,7 +124,7 @@ export default function RequestsPage() {
       limit(REQUESTS_PAGE_SIZE)
     )
   }, [db, user])
-  const { data: firestoreRequests, isLoading: isRequestsLoading } = useCollection(requestsQuery)
+  const { data: firestoreRequests, isLoading: isRequestsLoading, error: requestsError } = useCollection(requestsQuery)
 
   useEffect(() => {
     setOlderRequests([])
@@ -185,20 +187,27 @@ export default function RequestsPage() {
     }
   }
 
-  const loadAllRequests = async () => {
-    if (!firestoreRequests || isRequestsLoading) throw new Error("La primera página de la bitácora aún se está cargando.")
-    let requests = allFirestoreRequests
-    let hasMore = hasMoreRequests ?? requests.length === REQUESTS_PAGE_SIZE
-    while (hasMore) {
-      const previousLength = requests.length
-      const nextPage = await fetchNextRequestsPage(requests)
-      requests = nextPage.requests
-      hasMore = nextPage.hasMore && requests.length > previousLength
-    }
-    const firstPageIds = new Set(firestoreRequests.map(request => request.id))
-    setOlderRequests(requests.filter(request => !firstPageIds.has(request.id)))
-    setHasMoreRequests(false)
-    return requests
+  const loadAllRequests = () => {
+    if (requestsLoadPromise.current) return requestsLoadPromise.current
+    const loadPromise = (async () => {
+      if (!firestoreRequests || isRequestsLoading) throw new Error("La primera página de la bitácora aún se está cargando.")
+      let requests = allFirestoreRequests
+      let hasMore = hasMoreRequests ?? requests.length === REQUESTS_PAGE_SIZE
+      while (hasMore) {
+        const previousLength = requests.length
+        const nextPage = await fetchNextRequestsPage(requests)
+        requests = nextPage.requests
+        hasMore = nextPage.hasMore && requests.length > previousLength
+      }
+      const firstPageIds = new Set(firestoreRequests.map(request => request.id))
+      setOlderRequests(requests.filter(request => !firstPageIds.has(request.id)))
+      setHasMoreRequests(false)
+      return requests
+    })()
+    requestsLoadPromise.current = loadPromise
+    return loadPromise.finally(() => {
+      requestsLoadPromise.current = null
+    })
   }
 
   // Fetch Companies and Accounts
@@ -267,6 +276,20 @@ export default function RequestsPage() {
       return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     })
   }, [allRequests, searchTerm, selectedCompanyFilter, selectedStatusFilter])
+
+  useEffect(() => {
+    if (!searchTerm.trim() || hasMoreRequests !== true || isRequestsLoading) return
+    const timeout = window.setTimeout(() => {
+      setIsSearchingAllRequests(true)
+      loadAllRequests()
+        .catch(error => {
+          console.error("Could not search older service requests:", error)
+          toast({ variant: "destructive", title: "No se pudo buscar en todo el historial", description: error instanceof Error ? error.message : "Verifica la conexión e inténtalo de nuevo." })
+        })
+        .finally(() => setIsSearchingAllRequests(false))
+    }, 300)
+    return () => window.clearTimeout(timeout)
+  }, [searchTerm, hasMoreRequests, isRequestsLoading])
 
   const allCompanies = useMemo(() => {
     const combined = [...(firestoreCompanies || [])]
@@ -901,11 +924,19 @@ export default function RequestsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {isLoadingTotal ? (
+              {requestsError ? (
+                <TableRow>
+                  <TableCell colSpan={4} className="h-40 text-center text-destructive">
+                    No se pudo consultar la bitácora: {requestsError.message}
+                  </TableCell>
+                </TableRow>
+              ) : isLoadingTotal || isSearchingAllRequests ? (
                 <TableRow>
                   <TableCell colSpan={4} className="h-40 text-center">
                     <Loader2 className="h-8 w-8 animate-spin mx-auto text-primary/20" />
-                    <p className="mt-2 text-[10px] font-black uppercase text-muted-foreground tracking-widest">Sincronizando bitácora...</p>
+                    <p className="mt-2 text-[10px] font-black uppercase text-muted-foreground tracking-widest">
+                      {isSearchingAllRequests ? "Buscando en todo el historial..." : "Sincronizando bitácora..."}
+                    </p>
                   </TableCell>
                 </TableRow>
               ) : filteredRequests.length === 0 ? (
@@ -986,7 +1017,7 @@ export default function RequestsPage() {
           <p className="text-xs text-muted-foreground">
             Mostrando {allFirestoreRequests.length} expedientes; carga más para incluirlos en la búsqueda.
           </p>
-          <Button variant="outline" onClick={loadMoreRequests} disabled={isLoadingMoreRequests}>
+          <Button variant="outline" onClick={loadMoreRequests} disabled={isLoadingMoreRequests || isSearchingAllRequests}>
             {isLoadingMoreRequests ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
             Cargar más expedientes
           </Button>
